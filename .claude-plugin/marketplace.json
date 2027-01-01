@@ -1,0 +1,8 @@
+{
+  "name": "strata-setup",
+  "description": "Local Strata helpers for Claude Code",
+  "owner": { "name": "Lee Sinclair" },
+  "plugins": [
+    { "name": "strata-review", "source": "./plugin", "description": "Background code review and small helper jobs on a local Strata model." }
+  ]
+}

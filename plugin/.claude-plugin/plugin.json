@@ -1,0 +1,6 @@
+{
+  "name": "strata-review",
+  "version": "0.1.0",
+  "description": "Reviews the files Claude changes with a local Strata model, in the background, and hands over unconfirmed hints.",
+  "author": { "name": "Lee Sinclair" }
+}

@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Install and run Strata, and keep Ollama and friends out of its way.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+STATE=$ROOT/.state
+STOPPED=$STATE/stopped          # lines of: kind name was-disabled(0|1)
+INSTALLER_URL=https://github.com/Niko1221/Strata/releases/latest/download/install.sh
+# shellcheck source=config.env
+source "${STRATACTL_CONFIG:-$ROOT/config.env}"
+URL=http://127.0.0.1:$PORT
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'U'
+Usage: ./stratactl COMMAND
+
+  check                    show GPU, memory, disk, and what is competing for them
+  install                  install the Strata terminal into your home folder
+  plan                     show what would be downloaded; changes nothing
+  up [--force]             stop the others, then download (first time) and start
+                           --force: start even if the disk looks too small
+  down                     stop Strata, then restart what `up` stopped
+  status                   is Strata running and answering?
+  ask "question"           send one test question
+
+  stop-others [--disable]  stop Ollama etc.; --disable also stops it starting at boot
+  start-others             undo stop-others, including --disable
+
+Edit config.env to choose the model and what gets stopped.
+U
+}
+
+strata_bin() {
+  command -v strata 2>/dev/null && return
+  [[ -x $HOME/.local/bin/strata ]] && { say "$HOME/.local/bin/strata"; return; }
+  die "Strata is not installed. Run: ./stratactl install"
+}
+
+launch_args() {
+  ARGS=(--family "$FAMILY" --model "$MODEL" --context "$CONTEXT" --port "$PORT")
+  [[ -z $DATA_DIR ]] || ARGS+=(--data-dir "$DATA_DIR")
+  ARGS+=("${EXTRA_ARGS[@]}")
+}
+
+healthy() { curl -fsS -m 5 "$URL/health" >/dev/null 2>&1; }
+
+# --- competing software ---------------------------------------------------
+
+sc() { # sc user|system ARGS...
+  local kind=$1; shift
+  if [[ $kind == user ]]; then systemctl --user "$@"; else systemctl "$@"; fi
+}
+sc_change() {
+  local kind=$1; shift
+  if [[ $kind == user ]]; then systemctl --user "$@"; else sudo systemctl "$@"; fi
+}
+container_running() {
+  command -v docker >/dev/null &&
+    [[ $(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null) == true ]]
+}
+
+remember() { # remember KIND NAME DISABLED
+  mkdir -p "$STATE"; touch "$STOPPED"
+  # Keep an earlier "disabled" mark if the same thing is stopped twice.
+  local disabled=$3
+  if grep -qxF "$1 $2 1" "$STOPPED"; then disabled=1; fi
+  { grep -vE "^$1 ${2//./\\.} [01]$" "$STOPPED" || true; say "$1 $2 $disabled"; } >"$STOPPED.new"
+  mv "$STOPPED.new" "$STOPPED"
+}
+
+stop_unit() { # stop_unit KIND UNIT DISABLE
+  local kind=$1 unit=$2 disable=$3 active=0 enabled=0
+  if sc "$kind" is-active -q "$unit" 2>/dev/null; then active=1; fi
+  if [[ $disable == 1 ]] && sc "$kind" is-enabled -q "$unit" 2>/dev/null; then enabled=1; fi
+  (( active || enabled )) || return 0
+  if (( enabled )); then
+    sc_change "$kind" disable --now "$unit"
+    say "stopped and disabled $kind service $unit"
+  else
+    sc_change "$kind" stop "$unit"
+    say "stopped $kind service $unit"
+  fi
+  remember "$kind" "$unit" "$enabled"
+}
+
+stop_others() {
+  local disable=0 x pids
+  case "${1:-}" in
+    "") ;;
+    --disable) disable=1 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  # Services first: a service with Restart=always would bring a killed process back.
+  for x in "${STOP_USER_UNITS[@]}";   do stop_unit user   "$x" "$disable"; done
+  for x in "${STOP_SYSTEM_UNITS[@]}"; do stop_unit system "$x" "$disable"; done
+  for x in "${STOP_CONTAINERS[@]}"; do
+    container_running "$x" || continue
+    docker stop "$x" >/dev/null
+    say "stopped container $x"
+    remember container "$x" 0
+  done
+  for x in "${STOP_PROCESSES[@]}"; do
+    pids=$(pgrep -u "$UID" -x "$x" || true)
+    [[ -n $pids ]] || continue
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    for _ in {1..20}; do pgrep -u "$UID" -x "$x" >/dev/null || break; sleep 0.25; done
+    if pgrep -u "$UID" -x "$x" >/dev/null; then
+      warn "$x is still running (PID $(pgrep -u "$UID" -x "$x" | xargs))"
+    else
+      say "stopped process $x (start it again yourself if you need it)"
+    fi
+  done
+}
+
+start_others() {
+  [[ -s $STOPPED ]] || { say "Nothing to restart."; return; }
+  local kind name disabled failed=
+  while read -r kind name disabled <&3; do
+    local ok=1
+    case $kind in
+      container) docker start "$name" >/dev/null || ok=0 ;;
+      *) if [[ $disabled == 1 ]]; then sc_change "$kind" enable --now "$name" || ok=0
+         else sc_change "$kind" start "$name" || ok=0; fi ;;
+    esac
+    if (( ok )); then say "started $kind $name"
+    else warn "could not start $kind $name"; failed+="$kind $name $disabled"$'\n'; fi
+  done 3<"$STOPPED"
+  printf '%s' "$failed" >"$STOPPED"
+  [[ -z $failed ]] || return 1
+}
+
+# --- commands -------------------------------------------------------------
+
+cmd_check() {
+  local x found=0 dir=${DATA_DIR:-$HOME} driver
+  say "Model: $FAMILY $MODEL, context $CONTEXT"
+  if command -v nvidia-smi >/dev/null; then
+    nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version \
+      --format=csv,noheader | sed 's/^/GPU (name, total, free, driver): /'
+    driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
+    if [[ $driver =~ ^([0-9]+) ]] && (( BASH_REMATCH[1] < 580 )); then
+      warn "Strata's CUDA 13 engine needs NVIDIA driver 580 or newer"
+    fi
+  else
+    warn "nvidia-smi not found"
+  fi
+  grep -qw avx2 /proc/cpuinfo || warn "this CPU has no AVX2; Strata's engine will not start"
+  free -h | awk '/^Mem:/ {print "RAM: " $2 " total, " $7 " available"}'
+  while [[ ! -e $dir ]]; do dir=$(dirname "$dir"); done
+  df -h --output=avail,target "$dir" | awk 'NR==2 {print "Disk: " $1 " free on " $2}'
+  say "Competing software running now:"
+  for x in "${STOP_USER_UNITS[@]}"; do
+    if sc user is-active -q "$x" 2>/dev/null; then say "  user service $x"; found=1; fi
+  done
+  for x in "${STOP_SYSTEM_UNITS[@]}"; do
+    if sc system is-active -q "$x" 2>/dev/null; then say "  system service $x"; found=1; fi
+  done
+  for x in "${STOP_CONTAINERS[@]}"; do
+    if container_running "$x"; then say "  container $x"; found=1; fi
+  done
+  for x in "${STOP_PROCESSES[@]}"; do
+    if pgrep -u "$UID" -x "$x" >/dev/null; then say "  process $x"; found=1; fi
+  done
+  (( found )) || say "  none"
+}
+
+cmd_install() {
+  if [[ -x $HOME/.local/bin/strata ]]; then
+    say "Already installed: $("$HOME/.local/bin/strata" --version)"
+    say "To update: strata update"
+    return
+  fi
+  mkdir -p "$STATE"
+  curl -fsSL --connect-timeout 15 --max-time 120 "$INSTALLER_URL" -o "$STATE/install.sh"
+  # The installer checks the archive's SHA-256 and the release signature itself.
+  sh "$STATE/install.sh"
+}
+
+cmd_plan() {
+  local bin; bin=$(strata_bin); launch_args
+  "$bin" launch "${ARGS[@]}" --plan --no-tui
+}
+
+cmd_up() {
+  local force=0 bin plan rc=0
+  case "${1:-}" in "") ;; --force) force=1 ;; *) die "unknown option: $1" ;; esac
+  bin=$(strata_bin); launch_args
+  # Strata's plan exits 0 even when the model does not fit, so read its text.
+  # Do this before stopping anything.
+  plan=$("$bin" launch "${ARGS[@]}" --plan --no-tui) || die "Strata rejected the plan: $plan"
+  say "$plan"
+  if grep -q 'Not enough disk space' <<<"$plan" && (( ! force )); then
+    die "not enough disk space (see above). Nothing was stopped or downloaded."
+  fi
+  stop_others
+  "$bin" launch "${ARGS[@]}" --yes --no-tui || rc=$?
+  # 6 = still loading. 0 does not prove a model is serving, so ask the server.
+  if (( rc != 0 && rc != 6 )); then
+    die "strata launch failed (exit $rc). Run ./stratactl start-others to get Ollama back."
+  fi
+  say "Waiting for $URL ..."
+  for _ in {1..60}; do
+    if healthy; then say "Strata is ready. OpenAI-compatible API: $URL/v1"; return; fi
+    sleep 5
+  done
+  die "no answer on $URL after 5 minutes. Try: strata doctor --live"
+}
+
+cmd_down() {
+  local bin; bin=$(strata_bin)
+  "$bin" launch --stop
+  start_others
+}
+
+cmd_status() {
+  local bin; bin=$(strata_bin)
+  "$bin" launch --status
+  if healthy; then say "Answering on $URL"; else say "Not answering on $URL"; return 1; fi
+}
+
+cmd_ask() {
+  [[ -n ${1:-} ]] || die 'usage: ./stratactl ask "question"'
+  local body
+  body=$(python3 -c 'import json,sys; print(json.dumps({"model":"strata","messages":[{"role":"user","content":sys.argv[1]}]}))' "$1")
+  curl -fsS "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  check|install|plan|up|down|status|ask) "cmd_$cmd" "$@" ;;
+  stop-others)  stop_others "$@" ;;
+  start-others) start_others ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
