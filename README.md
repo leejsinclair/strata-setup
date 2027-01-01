@@ -65,7 +65,8 @@ Start Claude Code with `STRATA_REVIEW_DISABLE=1` or `SONAR_REVIEW_DISABLE=1`, or
 
 ### Limits
 
-- Files changed through shell commands such as `sed -i` are not reviewed.
+- Strata also reviews files changed through shell commands such as `sed -i`, unless
+  the same command commits them. `sonarhook` doesn't see shell edits at all.
 - Large changes are only partly reviewed (about 36,000 characters per turn). The
   report lists what was left out.
 

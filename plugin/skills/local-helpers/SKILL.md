@@ -10,4 +10,4 @@ These commands are on the PATH. They use a small, slow local model, so treat wha
 - **Explain low-priority SonarQube issues:** `strata-explain`. Writes `docs/.strata-review/explanations.md`.
 - **Is the background review useful?** `strata-review stats`.
 
-After a background review, record a verdict for every hint with `strata-review verdict ID confirmed|dismissed`. Base it on the code, not on how plausible the hint sounds.
+After a background review, record a verdict for every hint with `strata-review verdict ID... confirmed|dismissed`. Base it on the code, not on how plausible the hint sounds.
